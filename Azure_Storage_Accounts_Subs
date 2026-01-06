@@ -1,0 +1,107 @@
+import pandas as pd
+from io import BytesIO
+from azure.identity import DefaultAzureCredential
+from azure.mgmt.resource import SubscriptionClient
+from azure.mgmt.storage import StorageManagementClient
+from azure.storage.blob import BlobServiceClient
+
+credential = DefaultAzureCredential()
+sub_client = SubscriptionClient(credential)
+
+data = []
+
+for sub in sub_client.subscriptions.list():
+    subscription_id = sub.subscription_id
+    subscription_name = sub.display_name
+    print(f"\nSubscription: {subscription_name} ({subscription_id})")
+
+    storage_client = StorageManagementClient(credential, subscription_id)
+    storage_accounts = list(storage_client.storage_accounts.list())
+
+    print(f"Total Storage Accounts: {len(storage_accounts)}")
+
+    for sa in storage_accounts:
+        sa_name = sa.name
+        sa_rg = sa.id.split("/")[4]
+        print(f"\nStorage Account: {sa_name} (RG: {sa_rg})")
+
+        keys = storage_client.storage_accounts.list_keys(sa_rg, sa_name)
+        key = keys.keys[0].value
+        blob_service_url = f"https://{sa_name}.blob.core.windows.net"
+        blob_service_client = BlobServiceClient(account_url=blob_service_url, credential=key)
+
+        try:
+            containers = list(blob_service_client.list_containers())
+            print(f"Total Containers: {len(containers)}")
+
+            for container in containers:
+                container_name = container.name
+                container_client = blob_service_client.get_container_client(container_name)
+
+                total_size_bytes = 0
+                blob_count = 0
+
+                for blob in container_client.list_blobs():
+                    blob_count += 1
+                    total_size_bytes += blob.size
+
+                    data.append({
+                        "Subscription Name": subscription_name,
+                        "Subscription ID": subscription_id,
+                        "Storage Account": sa_name,
+                        "Resource Group": sa_rg,
+                        "Container Name": container_name,
+                        "Blob Name": blob.name,
+                        "Blob Size (MB)": round(blob.size / (1024 ** 2), 2),
+                        "Is Summary": False
+                    })
+
+                # Append a summary row for the container
+                data.append({
+                    "Subscription Name": subscription_name,
+                    "Subscription ID": subscription_id,
+                    "Storage Account": sa_name,
+                    "Resource Group": sa_rg,
+                    "Container Name": container_name,
+                    "Blob Name": "TOTAL",
+                    "Blob Size (MB)": round(total_size_bytes / (1024 ** 2), 2),
+                    "Is Summary": True,
+                    "Total Blobs": blob_count
+                })
+
+                print(f"Container: {container_name} - Total Blobs: {blob_count}, Total Size: {total_size_bytes / (1024 ** 2):.2f} MB")
+
+        except Exception as e:
+            print(f"Error accessing containers in SA '{sa_name}': {str(e)}")
+
+df = pd.DataFrame(data)
+
+# Reorder columns for readability
+cols = ["Subscription Name", "Subscription ID", "Storage Account", "Resource Group", "Container Name",
+        "Blob Name", "Blob Size (MB)", "Total Blobs", "Is Summary"]
+df = df[cols]
+csv_buffer = BytesIO()
+csv_filename = "azure_storage_report_with_summary.csv"
+df.to_csv(csv_buffer, index=False)
+csv_buffer.seek(0)  # Move to beginning
+
+# Define the storage container and blob name
+report_container_name = "storage-reports"
+report_blob_name = "azure_storage_report_with_summary.csv"
+
+# Ensure the container exists (creates it if not)
+try:
+    blob_service_client.create_container(report_container_name)
+except Exception:
+    pass  # Ignore if it already exists
+
+# Create a BlobClient to upload the file
+blob_client = blob_service_client.get_blob_client(container=report_container_name, blob=report_blob_name)
+
+# Upload the CSV
+blob_client.upload_blob(csv_buffer, overwrite=True)
+
+print(f"\n CSV uploaded to blob: {report_container_name}/{report_blob_name}")
+
+print(f"\n Data saved to {csv_filename}")
+                                                               
